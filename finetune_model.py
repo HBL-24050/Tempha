@@ -130,8 +130,8 @@ def main():
         sample_rows = train_sample.sample(n=SCALER_SAMPLE, random_state=SEED)
     else:
         sample_rows = train_sample
-    X_sample = np.clip(sample_rows[feature_cols].values.astype(np.float32),
-                       -np.finfo(np.float32).max, np.finfo(np.float32).max)
+    X_sample = np.clip(sample_rows[feature_cols].values.astype(np.float64),
+                       -np.finfo(np.float32).max, np.finfo(np.float32).max).astype(np.float32)
     scaler = StandardScaler()
     scaler.fit(X_sample)
     del train_sample, sample_rows, X_sample; gc.collect()
