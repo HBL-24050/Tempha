@@ -47,24 +47,24 @@ class TrafficClassifier(nn.Module):
 
 class ParquetDataset(Dataset):
     def __init__(self, parquet_path, scaler, feature_cols, shuffle=False):
-        self.df = pd.read_parquet(parquet_path, memory_map=True)
-        self.scaler = scaler
-        self.feature_cols = feature_cols
-        self.labels = self.df["Label"].values.astype(np.int64)
+        df = pd.read_parquet(parquet_path, memory_map=True)
+        self.labels = df["Label"].values.astype(np.int64)
+        # Extract features as float64 (safe), clip, downcast to float32, scale
+        F32_MAX = np.finfo(np.float32).max
+        X = df[feature_cols].values.astype(np.float64)
+        del df
+        X = np.clip(X, -F32_MAX, F32_MAX).astype(np.float32)
+        self.X = scaler.transform(X)
         if shuffle:
-            idx = np.random.permutation(len(self.df))
-            self.df = self.df.iloc[idx].reset_index(drop=True)
+            idx = np.random.permutation(len(self.X))
+            self.X = self.X[idx]
             self.labels = self.labels[idx]
 
     def __len__(self):
-        return len(self.df)
+        return len(self.X)
 
     def __getitem__(self, idx):
-        row = self.df.iloc[idx]
-        vals = [row[c] for c in self.feature_cols]
-        x = np.clip(vals, -np.finfo(np.float32).max, np.finfo(np.float32).max).astype(np.float32)
-        x = self.scaler.transform(x.reshape(1, -1)).flatten()
-        return torch.tensor(x, dtype=torch.float32), torch.tensor(self.labels[idx], dtype=torch.long)
+        return torch.tensor(self.X[idx], dtype=torch.float32), torch.tensor(self.labels[idx], dtype=torch.long)
 
 
 def save_checkpoint(model, optimizer, epoch, loss, best_val_loss, is_best=False):
