@@ -47,24 +47,44 @@ class TrafficClassifier(nn.Module):
 
 class ParquetDataset(Dataset):
     def __init__(self, parquet_path, scaler, feature_cols, shuffle=False):
-        df = pd.read_parquet(parquet_path, memory_map=True)
-        self.labels = df["Label"].values.astype(np.int64)
-        # Extract features as float64 (safe), clip, downcast to float32, scale
+        import pyarrow.parquet as pq
+        import tempfile
+        pf = pq.ParquetFile(parquet_path)
+        total = pf.metadata.num_rows
+        n_features = len(feature_cols)
+
+        self._tmp = tempfile.NamedTemporaryFile(delete=False)
+        self._tmp_path = self._tmp.name
+        X = np.memmap(self._tmp_path, dtype=np.float32, mode='w+', shape=(total, n_features))
+        labels = np.empty(total, dtype=np.int64)
+
+        offset = 0
         F32_MAX = np.finfo(np.float32).max
-        X = df[feature_cols].values.astype(np.float64)
-        del df
-        X = np.clip(X, -F32_MAX, F32_MAX).astype(np.float32)
-        self.X = scaler.transform(X)
-        if shuffle:
-            idx = np.random.permutation(len(self.X))
-            self.X = self.X[idx]
-            self.labels = self.labels[idx]
+        for batch in pf.iter_batches(batch_size=300_000, columns=feature_cols + ["Label"]):
+            df_chunk = batch.to_pandas()
+            size = len(df_chunk)
+            labels[offset:offset + size] = df_chunk["Label"].values
+            x = df_chunk[feature_cols].values.astype(np.float64)
+            x = np.clip(x, -F32_MAX, F32_MAX).astype(np.float32)
+            X[offset:offset + size] = scaler.transform(x)
+            offset += size
+            del df_chunk, x
+
+        self._order = np.random.permutation(total) if shuffle else np.arange(total)
+        self.X = X
+        self.labels = labels
 
     def __len__(self):
-        return len(self.X)
+        return len(self.labels)
 
     def __getitem__(self, idx):
-        return torch.tensor(self.X[idx], dtype=torch.float32), torch.tensor(self.labels[idx], dtype=torch.long)
+        i = self._order[idx]
+        return torch.from_numpy(self.X[i].copy()), torch.tensor(self.labels[i], dtype=torch.long)
+
+    def __del__(self):
+        import os
+        if hasattr(self, '_tmp_path') and os.path.exists(self._tmp_path):
+            os.unlink(self._tmp_path)
 
 
 def save_checkpoint(model, optimizer, epoch, loss, best_val_loss, is_best=False):
