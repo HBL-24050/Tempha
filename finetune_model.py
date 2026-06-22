@@ -61,8 +61,8 @@ class ParquetDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.df.iloc[idx]
-        x = np.array([row[c] for c in self.feature_cols], dtype=np.float32)
-        x = np.clip(x, -np.finfo(np.float32).max, np.finfo(np.float32).max)
+        vals = [row[c] for c in self.feature_cols]
+        x = np.clip(vals, -np.finfo(np.float32).max, np.finfo(np.float32).max).astype(np.float32)
         x = self.scaler.transform(x.reshape(1, -1)).flatten()
         return torch.tensor(x, dtype=torch.float32), torch.tensor(self.labels[idx], dtype=torch.long)
 
