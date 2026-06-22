@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from safetensors.torch import load_file, save_file
@@ -15,14 +15,14 @@ import glob
 
 DATA_PATH = "/content/drive/MyDrive/Lympha/Training_data/NF-CSE-CIC-IDS2018-v2.parquet"
 BASE_MODEL_PATH = "/content/drive/MyDrive/Lympha/model.safetensors"
-BASE_SCALER_PATH = "/content/drive/MyDrive/Lympha/scaler.pkl"
 OUTPUT_DIR = "/content/drive/MyDrive/Lympha"
-BATCH_SIZE = 128
+BATCH_SIZE = 64
 EPOCHS = 15
 LEARNING_RATE = 1e-4
 SEED = 42
 CHECKPOINT_DIR = "/content/drive/MyDrive/Lympha/checkpoints_ft"
 CHECKPOINT_INTERVAL = 5
+SCALER_SAMPLE = 100_000
 
 torch.manual_seed(SEED)
 np.random.seed(SEED)
@@ -36,113 +36,120 @@ class TrafficClassifier(nn.Module):
     def __init__(self, input_dim):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(input_dim, 512),
-            nn.BatchNorm1d(512),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(512, 256),
-            nn.BatchNorm1d(256),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, 128),
-            nn.BatchNorm1d(128),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(128, 64),
-            nn.BatchNorm1d(64),
-            nn.ReLU(),
-            nn.Dropout(0.1),
+            nn.Linear(input_dim, 512), nn.BatchNorm1d(512), nn.ReLU(), nn.Dropout(0.3),
+            nn.Linear(512, 256), nn.BatchNorm1d(256), nn.ReLU(), nn.Dropout(0.3),
+            nn.Linear(256, 128), nn.BatchNorm1d(128), nn.ReLU(), nn.Dropout(0.2),
+            nn.Linear(128, 64), nn.BatchNorm1d(64), nn.ReLU(), nn.Dropout(0.1),
             nn.Linear(64, 2),
         )
+    def forward(self, x): return self.net(x)
 
-    def forward(self, x):
-        return self.net(x)
+
+class ParquetDataset(Dataset):
+    def __init__(self, parquet_path, scaler, feature_cols, shuffle=False):
+        self.df = pd.read_parquet(parquet_path, memory_map=True)
+        self.scaler = scaler
+        self.feature_cols = feature_cols
+        self.labels = self.df["Label"].values.astype(np.int64)
+        if shuffle:
+            idx = np.random.permutation(len(self.df))
+            self.df = self.df.iloc[idx].reset_index(drop=True)
+            self.labels = self.labels[idx]
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        x = np.array([row[c] for c in self.feature_cols], dtype=np.float32)
+        x = np.clip(x, -np.finfo(np.float32).max, np.finfo(np.float32).max)
+        x = self.scaler.transform(x.reshape(1, -1)).flatten()
+        return torch.tensor(x, dtype=torch.float32), torch.tensor(self.labels[idx], dtype=torch.long)
 
 
 def save_checkpoint(model, optimizer, epoch, loss, best_val_loss, is_best=False):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     ckpt_path = os.path.join(CHECKPOINT_DIR, f"checkpoint_epoch_{epoch}.pt")
-    torch.save(
-        {
-            "epoch": epoch,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "loss": loss,
-            "best_val_loss": best_val_loss,
-        },
-        ckpt_path,
-    )
+    torch.save({"epoch": epoch, "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(), "loss": loss,
+                "best_val_loss": best_val_loss}, ckpt_path)
     if is_best:
-        best_path = os.path.join(CHECKPOINT_DIR, "checkpoint_best.pt")
-        torch.save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "loss": loss,
-                "best_val_loss": best_val_loss,
-            },
-            best_path,
-        )
+        torch.save({"epoch": epoch, "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(), "loss": loss,
+                    "best_val_loss": best_val_loss},
+                   os.path.join(CHECKPOINT_DIR, "checkpoint_best.pt"))
     print(f"  [Checkpoint] Saved checkpoint_epoch_{epoch}.pt", flush=True)
 
 
 def main():
-    print(f"Dataset: {DATA_PATH}", flush=True)
-    print("Loading dataset...", flush=True)
-    df = pd.read_parquet(DATA_PATH, memory_map=True)
-    df.drop(columns=COLS_TO_DROP, errors="ignore", inplace=True)
-    print(f"Dataset shape: {df.shape}", flush=True)
-    print(f"Label distribution:\n{df['Label'].value_counts()}", flush=True)
-
-    # 80/20 split
-    train_df, test_df = train_test_split(
-        df, test_size=0.2, random_state=SEED, stratify=df["Label"]
-    )
-    del df
-    gc.collect()
-    print(f"Train: {len(train_df):,}  Test: {len(test_df):,}", flush=True)
-
-    X_train = np.clip(train_df.drop(columns=["Label"]).values, -np.finfo(np.float32).max, np.finfo(np.float32).max).astype(np.float32)
-    y_train = train_df["Label"].values.astype(np.int64)
-    del train_df
-    gc.collect()
-
-    X_test = np.clip(test_df.drop(columns=["Label"]).values, -np.finfo(np.float32).max, np.finfo(np.float32).max).astype(np.float32)
-    y_test = test_df["Label"].values.astype(np.int64)
-    del test_df
-    gc.collect()
-
-    # Fit new scaler on the new dataset
-    print("Fitting scaler on new dataset...", flush=True)
-    scaler = StandardScaler()
-    X_train = scaler.fit_transform(X_train)
-    X_test = scaler.transform(X_test)
-
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    joblib.dump(scaler, os.path.join(OUTPUT_DIR, "scaler_ft.pkl"))
+    train_path = os.path.join(OUTPUT_DIR, "train_set_ft.parquet")
+    test_path = os.path.join(OUTPUT_DIR, "test_set_ft.parquet")
+    ds_marker = os.path.join(OUTPUT_DIR, ".dataset_ft_path")
+
+    # Check if cached splits exist and match current dataset
+    cached_ds = None
+    if os.path.exists(ds_marker):
+        with open(ds_marker) as f:
+            cached_ds = f.read().strip()
+
+    if cached_ds != DATA_PATH:
+        for p in [train_path, test_path, ds_marker]:
+            if os.path.exists(p): os.remove(p)
+
+    if not os.path.exists(train_path) or not os.path.exists(test_path):
+        print(f"Dataset: {DATA_PATH}", flush=True)
+        print("Loading dataset (this may take a moment)...", flush=True)
+        df = pd.read_parquet(DATA_PATH, memory_map=True)
+        df.drop(columns=COLS_TO_DROP, errors="ignore", inplace=True)
+        print(f"Shape: {df.shape}", flush=True)
+        print(f"Labels:\n{df['Label'].value_counts()}", flush=True)
+
+        train_df, test_df = train_test_split(
+            df, test_size=0.2, random_state=SEED, stratify=df["Label"])
+        del df; gc.collect()
+
+        train_df.to_parquet(train_path, index=False)
+        test_df.to_parquet(test_path, index=False)
+        with open(ds_marker, "w") as f: f.write(DATA_PATH)
+        print(f"Train: {len(train_df):,}  Test: {len(test_df):,}  (cached)", flush=True)
+        del train_df, test_df; gc.collect()
+    else:
+        print("Loading cached train/test splits...", flush=True)
+        # just read column count to print
+        t = pd.read_parquet(train_path, columns=["Label"])
+        e = pd.read_parquet(test_path, columns=["Label"])
+        print(f"Train: {len(t):,}  Test: {len(e):,}", flush=True)
+        del t, e; gc.collect()
+
+    print("Fitting scaler on a sample...", flush=True)
+    train_sample = pd.read_parquet(train_path, memory_map=True)
+    feature_cols = [c for c in train_sample.columns if c != "Label"]
+    # sample for scaler fitting
+    if len(train_sample) > SCALER_SAMPLE:
+        sample_rows = train_sample.sample(n=SCALER_SAMPLE, random_state=SEED)
+    else:
+        sample_rows = train_sample
+    X_sample = np.clip(sample_rows[feature_cols].values.astype(np.float32),
+                       -np.finfo(np.float32).max, np.finfo(np.float32).max)
+    scaler = StandardScaler()
+    scaler.fit(X_sample)
+    del train_sample, sample_rows, X_sample; gc.collect()
+
+    scaler_path = os.path.join(OUTPUT_DIR, "scaler_ft.pkl")
+    joblib.dump(scaler, scaler_path)
     print("Scaler saved", flush=True)
 
-    train_dataset = TensorDataset(
-        torch.tensor(X_train, dtype=torch.float32),
-        torch.tensor(y_train, dtype=torch.long),
-    )
-    del X_train, y_train
-    gc.collect()
+    train_dataset = ParquetDataset(train_path, scaler, feature_cols, shuffle=True)
+    test_dataset = ParquetDataset(test_path, scaler, feature_cols)
 
-    test_dataset = TensorDataset(
-        torch.tensor(X_test, dtype=torch.float32),
-        torch.tensor(y_test, dtype=torch.long),
-    )
-    del X_test, y_test
-    gc.collect()
+    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=False,
+                              num_workers=0, pin_memory=False)
+    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False,
+                             num_workers=0, pin_memory=False)
 
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
-
-    # Load existing model
-    print(f"Loading base model from {BASE_MODEL_PATH}...", flush=True)
-    model = TrafficClassifier(input_dim=train_dataset.tensors[0].shape[1]).to(device)
+    print(f"Loading base model...", flush=True)
+    model = TrafficClassifier(input_dim=len(feature_cols)).to(device)
     state_dict = load_file(BASE_MODEL_PATH, device=str(device))
     model.load_state_dict(state_dict)
     print("Base model loaded.", flush=True)
@@ -150,14 +157,12 @@ def main():
     class_weights = torch.tensor([1.0, 25.0], dtype=torch.float32).to(device)
     criterion = nn.CrossEntropyLoss(weight=class_weights)
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=3
-    )
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
 
     start_epoch = 1
     best_val_loss = float("inf")
 
-    print(f"Fine-tuning for {EPOCHS} epochs (LR={LEARNING_RATE})...\n", flush=True)
+    print(f"Fine-tuning {EPOCHS} epochs (LR={LEARNING_RATE})...\n", flush=True)
 
     for epoch in range(start_epoch, EPOCHS + 1):
         model.train()
@@ -165,56 +170,42 @@ def main():
         for batch_X, batch_y in train_loader:
             batch_X, batch_y = batch_X.to(device), batch_y.to(device)
             optimizer.zero_grad()
-            outputs = model(batch_X)
-            loss = criterion(outputs, batch_y)
+            loss = criterion(model(batch_X), batch_y)
             loss.backward()
             optimizer.step()
             train_loss += loss.item() * batch_X.size(0)
-
         train_loss /= len(train_loader.dataset)
 
         model.eval()
         val_loss = 0.0
-        correct = 0
-        total = 0
+        correct = total = 0
         with torch.no_grad():
             for batch_X, batch_y in test_loader:
                 batch_X, batch_y = batch_X.to(device), batch_y.to(device)
                 outputs = model(batch_X)
                 loss = criterion(outputs, batch_y)
                 val_loss += loss.item() * batch_X.size(0)
-                _, predicted = torch.max(outputs, 1)
+                _, pred = torch.max(outputs, 1)
                 total += batch_y.size(0)
-                correct += (predicted == batch_y).sum().item()
-
+                correct += (pred == batch_y).sum().item()
         val_loss /= len(test_loader.dataset)
         acc = correct / total * 100
         scheduler.step(val_loss)
 
-        print(
-            f"Epoch {epoch:2d}/{EPOCHS}  "
-            f"Train Loss: {train_loss:.4f}  "
-            f"Val Loss: {val_loss:.4f}  "
-            f"Val Acc: {acc:.2f}%",
-            flush=True,
-        )
+        print(f"Epoch {epoch:2d}/{EPOCHS}  Train Loss: {train_loss:.4f}  "
+              f"Val Loss: {val_loss:.4f}  Val Acc: {acc:.2f}%", flush=True)
 
         is_best = val_loss < best_val_loss
-        if is_best:
-            best_val_loss = val_loss
+        if is_best: best_val_loss = val_loss
         if epoch % CHECKPOINT_INTERVAL == 0 or is_best:
             save_checkpoint(model, optimizer, epoch, val_loss, best_val_loss, is_best=is_best)
 
-    # Save fine-tuned model
     ft_path = os.path.join(OUTPUT_DIR, "model_ft.safetensors")
-    state_dict = {k: v.contiguous() for k, v in model.state_dict().items()}
-    save_file(state_dict, ft_path)
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, ft_path)
     print(f"\nFine-tuned model saved to {ft_path}", flush=True)
 
     with open(os.path.join(OUTPUT_DIR, "model_info_ft.txt"), "w") as f:
-        f.write(f"input_dim={train_dataset.tensors[0].shape[1]}\n")
-        f.write(f"base_model={BASE_MODEL_PATH}\n")
-        f.write(f"finetune_dataset={DATA_PATH}\n")
+        f.write(f"input_dim={len(feature_cols)}\n")
 
     print("Done!", flush=True)
 
